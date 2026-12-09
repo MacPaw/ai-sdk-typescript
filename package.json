@@ -101,7 +101,7 @@
   },
   "devDependencies": {
     "@ai-sdk/openai": "4.0.125",
-    "@ai-sdk/provider": "4.0.39",
+    "@ai-sdk/provider": "4.0.40",
     "@eslint/js": "^10.0.1",
     "@nestjs/common": "^12.6.0",
     "@semantic-release/changelog": "^7.0.0",
