@@ -122,14 +122,24 @@ export function createGatewayFetch(
     // for non-gateway requests we also avoid leaking the sentinel downstream.
     stripPlaceholderAuthorization(headers, GATEWAY_PLACEHOLDER_API_KEY);
 
+    const signal = init?.signal ?? requestClone?.signal;
+
+    // A Request exposes its body only as a one-shot stream. Buffer it so the pipeline
+    // can replay it on token refresh and on retries. Piping it lets `signal` stop the read.
+    const body =
+      init?.body ??
+      (requestClone?.body
+        ? await new Response(requestClone.body.pipeThrough(new TransformStream(), { signal })).arrayBuffer()
+        : undefined);
+
     return executeRequestPipeline(
       resolvedConfig,
       {
         url: resolvedUrl.toString(),
         method: init?.method ?? requestClone?.method ?? 'GET',
         headers: headersToRecord(headers),
-        body: init?.body ?? requestClone?.body,
-        signal: init?.signal ?? requestClone?.signal,
+        body,
+        signal,
       },
       {
         includeConfigHeaders: isGatewayRequest,

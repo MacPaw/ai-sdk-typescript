@@ -77,6 +77,10 @@ function shouldAutoSetJsonContentType(body: RequestInit['body'], headers: Record
   return !isFormData && !isBlob;
 }
 
+function isStreamBody(body: RequestInit['body']): boolean {
+  return typeof ReadableStream !== 'undefined' && body instanceof ReadableStream;
+}
+
 function redactSensitiveHeaders(headers: Record<string, string>): Record<string, string> {
   const redacted: Record<string, string> = {};
   for (const [key, value] of Object.entries(headers)) {
@@ -138,6 +142,8 @@ async function executeFetch(fetchImpl: typeof fetch | undefined, requestConfig: 
     headers: requestConfig.headers,
     body: requestConfig.body,
     signal: requestConfig.signal,
+    // fetch rejects a stream body unless `duplex` is set.
+    ...(isStreamBody(requestConfig.body) ? { duplex: 'half' } : undefined),
   });
 }
 
@@ -196,7 +202,7 @@ async function executeWithAuth(
     if (behavior.allowAuthRetry && !isTokenRetry && err instanceof AuthError) {
       // ReadableStream bodies are single-consumer: once the first request reads
       // the stream it is consumed and cannot be replayed on the retry attempt.
-      if (typeof ReadableStream !== 'undefined' && request.body instanceof ReadableStream) {
+      if (isStreamBody(request.body)) {
         throw err;
       }
       return executeWithAuth(config, request, behavior, true);
@@ -287,7 +293,8 @@ async function executeRequest(
     }
   }
 
-  if (config.retry) {
+  // A consumed stream cannot be sent again, so stream bodies get a single attempt.
+  if (config.retry && !isStreamBody(request.body)) {
     // doRequest() re-runs the full middleware chain on each retry attempt.
     // Middleware with side effects (metrics, audit logs) will fire per attempt.
     return withRetry(doRequest, {
