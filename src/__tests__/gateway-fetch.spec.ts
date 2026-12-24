@@ -1,3 +1,5 @@
+import { createServer, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { createGatewayFetch } from '../gateway-fetch';
 import { AIGatewayError } from '../gateway-errors';
@@ -485,5 +487,126 @@ describe('createGatewayFetch', () => {
     expect(response.status).toBe(200);
     expect(customFetchImpl).toHaveBeenCalledTimes(1);
     expect(globalThis.fetch).not.toHaveBeenCalled();
+  });
+});
+
+// The mocked fetch above accepts any body, so these run the real one against a local server.
+describe('createGatewayFetch — request bodies over real fetch', () => {
+  const payload = JSON.stringify({ model: 'openai/gpt-5', messages: [] });
+  let server: Server;
+  let baseURL: string;
+  let statuses: number[];
+  let received: Array<{ authorization?: string; contentType?: string; body: string }>;
+
+  beforeEach(async () => {
+    statuses = [];
+    received = [];
+    server = createServer((req, res) => {
+      let body = '';
+      req.on('data', (chunk) => (body += chunk));
+      req.on('end', () => {
+        received.push({
+          authorization: req.headers.authorization,
+          contentType: req.headers['content-type'],
+          body,
+        });
+        res.writeHead(statuses.shift() ?? 200, { 'content-type': 'application/json' });
+        res.end('{}');
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    baseURL = `http://127.0.0.1:${(server.address() as AddressInfo).port}/ai`;
+  });
+
+  afterEach(async () => {
+    // Node 18 does not close idle keep-alive connections on server.close().
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  });
+
+  function makeFetch() {
+    return createGatewayFetch({
+      baseURL,
+      getAuthToken: async (forceRefresh) => (forceRefresh ? 'fresh' : 'stale'),
+      retry: { maxAttempts: 2, initialDelayMs: 1, maxDelayMs: 1 },
+    });
+  }
+
+  function makeRequest() {
+    return new Request(`${baseURL}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: payload,
+    });
+  }
+
+  function makeStreamInit() {
+    return { method: 'POST', body: new Blob([payload]).stream(), duplex: 'half' } as RequestInit;
+  }
+
+  it('sends the body of a Request', async () => {
+    const response = await makeFetch()(makeRequest());
+
+    expect(response.status).toBe(200);
+    expect(received).toEqual([{ authorization: 'Bearer stale', contentType: 'application/json', body: payload }]);
+  });
+
+  it('sends a Request without a body', async () => {
+    const response = await makeFetch()(new Request(`${baseURL}/v1/models`));
+
+    expect(response.status).toBe(200);
+    expect(received[0].body).toBe('');
+  });
+
+  it('replays the body of a Request after a retryable status', async () => {
+    statuses = [503];
+    const response = await makeFetch()(makeRequest());
+
+    expect(response.status).toBe(200);
+    expect(received.map((r) => r.body)).toEqual([payload, payload]);
+  });
+
+  it('replays the body of a Request after a token refresh', async () => {
+    statuses = [401];
+    const response = await makeFetch()(makeRequest());
+
+    expect(response.status).toBe(200);
+    expect(received.map((r) => [r.authorization, r.body])).toEqual([
+      ['Bearer stale', payload],
+      ['Bearer fresh', payload],
+    ]);
+  });
+
+  it.each(['init', 'Request'])('stops reading the body of a Request when the %s signal aborts', async (source) => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    const request = new Request(`${baseURL}/v1/chat/completions`, {
+      method: 'POST',
+      body: new ReadableStream({ start: (stream) => stream.enqueue(new TextEncoder().encode('{')) }), // never closes
+      duplex: 'half',
+      ...(source === 'Request' ? { signal } : undefined),
+    } as RequestInit);
+
+    const response = makeFetch()(request, source === 'init' ? { signal } : undefined);
+    setTimeout(() => controller.abort(), 10);
+
+    await expect(response).rejects.toMatchObject({ name: 'AbortError' });
+    expect(received).toEqual([]);
+  });
+
+  it('sends a ReadableStream passed as init.body', async () => {
+    const response = await makeFetch()(`${baseURL}/v1/chat/completions`, makeStreamInit());
+
+    expect(response.status).toBe(200);
+    expect(received.map((r) => r.body)).toEqual([payload]);
+  });
+
+  it('surfaces the gateway error instead of retrying a consumed ReadableStream', async () => {
+    statuses = [503];
+
+    await expect(makeFetch()(`${baseURL}/v1/chat/completions`, makeStreamInit())).rejects.toMatchObject({
+      statusCode: 503,
+    });
+    expect(received).toHaveLength(1);
   });
 });
